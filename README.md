@@ -3,7 +3,8 @@
 A Go service that receives call-completion webhooks from our telephony provider,
 stores them, and updates per-account call statistics.
 
-It is in production. It is misbehaving.
+It is in production. It was misbehaving — see [SOLUTION.md](SOLUTION.md) for
+what was broken, why, and how each defect is now covered by a test.
 
 ## The incident
 
