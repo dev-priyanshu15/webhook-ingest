@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -26,6 +27,12 @@ type Event struct {
 type Stats struct {
 	CallCount        int64
 	TotalDurationSec int64
+}
+
+// querier is the subset of pgx shared by *pgxpool.Pool and pgx.Tx, so the
+// same statement can run inside or outside a transaction.
+type querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
 // Store is a Postgres-backed repository.
@@ -72,6 +79,45 @@ func (s *Store) EventExists(ctx context.Context, eventID string) (bool, error) {
 	return true, nil
 }
 
+// RecordDelivery applies one delivery exactly once.
+//
+// The event row, the call row, and the account aggregate all move together in
+// a single transaction, keyed on the unique events.event_id index. If the id
+// is already stored the insert affects no rows, the transaction rolls back,
+// and applied is false — so a redelivery, including one racing another copy of
+// itself, can never increment a counter twice. The database does the
+// deduplication, which is the only place it can be decided atomically.
+func (s *Store) RecordDelivery(ctx context.Context, e Event) (applied bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO events (event_id, call_id, account_id, payload)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (event_id) DO NOTHING`,
+		e.EventID, e.CallID, e.AccountID, e.Payload)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+
+	if err := upsertCall(ctx, tx, e); err != nil {
+		return false, err
+	}
+	if err := incrementAccountStats(ctx, tx, e.AccountID, e.DurationSec); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // InsertEvent stores the raw delivery.
 func (s *Store) InsertEvent(ctx context.Context, e Event) error {
 	_, err := s.pool.Exec(ctx,
@@ -83,7 +129,11 @@ func (s *Store) InsertEvent(ctx context.Context, e Event) error {
 
 // UpsertCall creates or refreshes the call record for this event.
 func (s *Store) UpsertCall(ctx context.Context, e Event) error {
-	_, err := s.pool.Exec(ctx,
+	return upsertCall(ctx, s.pool, e)
+}
+
+func upsertCall(ctx context.Context, q querier, e Event) error {
+	_, err := q.Exec(ctx,
 		`INSERT INTO calls (call_id, account_id, status, duration_sec, recording_url, updated_at)
 		 VALUES ($1, $2, $3, $4, $5, now())
 		 ON CONFLICT (call_id) DO UPDATE SET
@@ -105,7 +155,11 @@ func (s *Store) MarkRecordingProcessed(ctx context.Context, callID string) error
 
 // IncrementAccountStats folds one completed call into the durable aggregate.
 func (s *Store) IncrementAccountStats(ctx context.Context, accountID string, durationSec int) error {
-	_, err := s.pool.Exec(ctx,
+	return incrementAccountStats(ctx, s.pool, accountID, durationSec)
+}
+
+func incrementAccountStats(ctx context.Context, q querier, accountID string, durationSec int) error {
+	_, err := q.Exec(ctx,
 		`INSERT INTO account_stats (account_id, call_count, total_duration_sec)
 		 VALUES ($1, 1, $2)
 		 ON CONFLICT (account_id) DO UPDATE SET
@@ -128,4 +182,26 @@ func (s *Store) AccountStats(ctx context.Context, accountID string) (Stats, erro
 		return Stats{}, err
 	}
 	return st, nil
+}
+
+// AllAccountStats reads every durable aggregate, used to warm the in-memory
+// cache at startup so a restart does not serve zeroes.
+func (s *Store) AllAccountStats(ctx context.Context) (map[string]Stats, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT account_id, call_count, total_duration_sec FROM account_stats`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]Stats)
+	for rows.Next() {
+		var id string
+		var st Stats
+		if err := rows.Scan(&id, &st.CallCount, &st.TotalDurationSec); err != nil {
+			return nil, err
+		}
+		out[id] = st
+	}
+	return out, rows.Err()
 }
