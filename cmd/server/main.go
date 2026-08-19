@@ -40,6 +40,14 @@ func main() {
 	defer func() { _ = rdb.Close() }()
 
 	svc := ingest.New(st, stats.NewCache(), rdb, log)
+
+	// The stats cache is process-local. Without this, every deploy serves
+	// zeroes until fresh traffic rebuilds the totals.
+	if err := svc.WarmCache(ctx); err != nil {
+		log.Error("warm stats cache", "err", err)
+		os.Exit(1)
+	}
+
 	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: httpapi.NewRouter(svc, log)}
 
 	go func() {
@@ -59,5 +67,10 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("shutdown", "err", err)
+	}
+	// Stop the listener first, then drain the recording work already in
+	// flight, so a deploy finishes what it accepted instead of dropping it.
+	if err := svc.Shutdown(shutdownCtx); err != nil {
+		log.Error("drain in-flight work", "err", err)
 	}
 }

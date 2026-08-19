@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/convin/webhook-ingest/internal/config"
 	"github.com/convin/webhook-ingest/internal/httpapi"
@@ -57,9 +58,9 @@ func NewStore(t *testing.T) *store.Store {
 	return s
 }
 
-// NewServer starts an in-process HTTP server backed by the configured
-// Postgres and Redis, and returns it alongside the store for assertions.
-func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
+// NewService builds an ingest service against the configured Postgres and
+// Redis, draining any in-flight background work when the test finishes.
+func NewService(t *testing.T) (*ingest.Service, *store.Store) {
 	t.Helper()
 	cfg := config.Load()
 
@@ -71,10 +72,29 @@ func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
 	}
 	t.Cleanup(func() { _ = rdb.Close() })
 
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := ingest.New(s, stats.NewCache(), rdb, log)
+	svc := ingest.New(s, stats.NewCache(), rdb, Logger())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := svc.Shutdown(ctx); err != nil {
+			t.Errorf("drain service: %v", err)
+		}
+	})
+	return svc, s
+}
 
-	srv := httptest.NewServer(httpapi.NewRouter(svc, log))
+// Logger returns a logger that discards output.
+func Logger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// NewServer starts an in-process HTTP server backed by the configured
+// Postgres and Redis, and returns it alongside the store for assertions.
+func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
+	t.Helper()
+
+	svc, s := NewService(t)
+	srv := httptest.NewServer(httpapi.NewRouter(svc, Logger()))
 	t.Cleanup(srv.Close)
 	return srv, s
 }

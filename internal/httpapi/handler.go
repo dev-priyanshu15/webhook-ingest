@@ -3,6 +3,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 
@@ -28,10 +29,17 @@ func (h *Handler) postCallWebhook(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.svc.Ingest(r.Context(), evt); err != nil {
 		h.log.Error("ingest failed", "event_id", evt.EventID, "err", err)
+		// Either way the provider retries, which is safe now that ingestion
+		// is idempotent; 503 just says the fault is ours and temporary.
+		if errors.Is(err, ingest.ErrShuttingDown) {
+			writeError(w, http.StatusServiceUnavailable, "shutting down")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "ingest failed")
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"accepted"}`))
 }
