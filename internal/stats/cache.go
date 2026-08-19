@@ -36,7 +36,12 @@ func (c *Cache) Get(accountID string) AccountStats {
 }
 
 // Record folds one completed call into an account's running totals.
+// Callers may be concurrent request goroutines, so the write is guarded by
+// the same lock Get reads under.
 func (c *Cache) Record(accountID string, durationSec int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	s, ok := c.m[accountID]
 	if !ok {
 		s = &AccountStats{}
@@ -44,4 +49,18 @@ func (c *Cache) Record(accountID string, durationSec int) {
 	}
 	s.CallCount++
 	s.TotalDurationSec += int64(durationSec)
+}
+
+// Hydrate replaces the cache contents with the durable totals read from
+// Postgres. It is called at startup so a restart does not reset the numbers
+// the stats endpoint serves.
+func (c *Cache) Hydrate(totals map[string]AccountStats) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	m := make(map[string]*AccountStats, len(totals))
+	for id, st := range totals {
+		m[id] = &AccountStats{CallCount: st.CallCount, TotalDurationSec: st.TotalDurationSec}
+	}
+	c.m = m
 }
